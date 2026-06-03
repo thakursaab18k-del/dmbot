@@ -2,8 +2,8 @@ import os
 import logging
 import uvicorn
 from fastapi import FastAPI, Request
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
-from telegram.ext import Application, ChatJoinRequestHandler, CallbackQueryHandler
+from telegram import Update, Bot
+from telegram.ext import Application, ChatJoinRequestHandler, ContextTypes
 
 # Setup logging
 logging.basicConfig(
@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 # Fetch variables from Render Environment Variables
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL") # Render provides this automatically!
-DEFAULT_MESSAGE = "Thanks for your request to join! Please click below to verify."
+DEFAULT_MESSAGE = "Thanks for your request to join! Please wait for admin review."
 
 # Initialize FastAPI app for Render to connect to
 api_app = FastAPI()
@@ -27,43 +27,30 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = join_request.from_user
     chat = join_request.chat
 
-    welcome_text = DEFAULT_MESSAGE
+    raw_welcome_text = DEFAULT_MESSAGE
     try:
         chat_administrators = await context.bot.get_chat_administrators(chat_id=chat.id)
         for admin_member in chat_administrators:
             admin_uid = admin_member.user.id
             custom_env_msg = os.environ.get(f"ADMIN_MESSAGE_{admin_uid}")
             if custom_env_msg:
-                welcome_text = custom_env_msg
+                raw_welcome_text = custom_env_msg
                 break
     except Exception as e:
         logger.error(f"Could not fetch admins for channel {chat.id}: {e}")
 
-    keyboard = [[InlineKeyboardButton("✅ Verify & Join Channel", callback_data=f"approve_{chat.id}_{user.id}")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    # Decodes any literal \n strings into actual line breaks for Telegram
+    welcome_text = raw_welcome_text.replace("\\n", "\n")
 
     try:
-        await context.bot.send_message(chat_id=user.id, text=welcome_text, reply_markup=reply_markup)
+        # Sends strictly the message text without any inline buttons
+        await context.bot.send_message(chat_id=user.id, text=welcome_text)
+        logger.info(f"Successfully sent text DM to user {user.id}")
     except Exception as e:
         logger.error(f"Failed to DM user {user.id}: {e}")
 
-async def handle_verification_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    data_parts = query.data.split("_")
-    channel_id = int(data_parts[1])
-    user_id = int(data_parts[2])
-
-    try:
-        await context.bot.approve_chat_join_request(chat_id=channel_id, user_id=user_id)
-        await query.edit_message_text(text="🎉 **Success!** Your request has been approved.")
-    except Exception as e:
-        logger.error(f"Failed approval: {e}")
-        await query.edit_message_text(text="⚠️ Auto-approval failed.")
-
-# Register handlers to our PTB Application
+# Register only the join request handler to our PTB Application
 ptb_app.add_handler(ChatJoinRequestHandler(handle_join_request))
-ptb_app.add_handler(CallbackQueryHandler(handle_verification_click, pattern="^approve_"))
 
 # FastAPI endpoint where Telegram will send our join requests
 @api_app.post("/webhook")
@@ -82,7 +69,7 @@ async def on_startup():
     webhook_url = f"{RENDER_URL}/webhook"
     logger.info(f"Setting webhook to: {webhook_url}")
     
-    # Intialize the underlying framework manually
+    # Initialize the underlying framework manually
     await ptb_app.initialize()
     await ptb_app.bot.set_webhook(url=webhook_url)
 
